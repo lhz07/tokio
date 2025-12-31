@@ -113,7 +113,7 @@ enum State {
 #[derive(Debug)]
 enum Operation {
     Read(io::Result<usize>),
-    Write(io::Result<()>),
+    Write(io::Result<usize>),
     Seek(io::Result<u64>),
 }
 
@@ -636,7 +636,7 @@ impl AsyncRead for File {
                             inner.state = State::Idle(Some(buf));
                             return Poll::Ready(Err(e));
                         }
-                        Operation::Write(Ok(())) => {
+                        Operation::Write(Ok(_)) => {
                             assert!(buf.is_empty());
                             inner.state = State::Idle(Some(buf));
                             continue;
@@ -752,14 +752,15 @@ impl AsyncWrite for File {
 
                     let n = buf.copy_from(src, me.max_buf_size);
                     let std = me.std.clone();
-
+                    let waker = cx.waker().clone();
                     let blocking_task_join_handle = spawn_mandatory_blocking(move || {
                         let res = if let Some(seek) = seek {
                             (&*std).seek(seek).and_then(|_| buf.write_to(&mut &*std))
                         } else {
                             buf.write_to(&mut &*std)
                         };
-
+                        let res = res.map(|_| n);
+                        waker.wake();
                         (Operation::Write(res), buf)
                     })
                     .ok_or_else(|| {
@@ -768,7 +769,7 @@ impl AsyncWrite for File {
 
                     inner.state = State::Busy(blocking_task_join_handle);
 
-                    return Poll::Ready(Ok(n));
+                    return Poll::Pending;
                 }
                 State::Busy(ref mut rx) => {
                     let (op, buf) = ready!(Pin::new(rx).poll(cx))?;
@@ -784,8 +785,7 @@ impl AsyncWrite for File {
                         Operation::Write(res) => {
                             // If the previous write was successful, continue.
                             // Otherwise, error.
-                            res?;
-                            continue;
+                            return Poll::Ready(res);
                         }
                         Operation::Seek(_) => {
                             // Ignore the seek
@@ -823,14 +823,15 @@ impl AsyncWrite for File {
 
                     let n = buf.copy_from_bufs(bufs, me.max_buf_size);
                     let std = me.std.clone();
-
+                    let waker = cx.waker().clone();
                     let blocking_task_join_handle = spawn_mandatory_blocking(move || {
                         let res = if let Some(seek) = seek {
                             (&*std).seek(seek).and_then(|_| buf.write_to(&mut &*std))
                         } else {
                             buf.write_to(&mut &*std)
                         };
-
+                        let res = res.map(|_| n);
+                        waker.wake();
                         (Operation::Write(res), buf)
                     })
                     .ok_or_else(|| {
@@ -839,7 +840,7 @@ impl AsyncWrite for File {
 
                     inner.state = State::Busy(blocking_task_join_handle);
 
-                    return Poll::Ready(Ok(n));
+                    return Poll::Pending;
                 }
                 State::Busy(ref mut rx) => {
                     let (op, buf) = ready!(Pin::new(rx).poll(cx))?;
@@ -855,8 +856,7 @@ impl AsyncWrite for File {
                         Operation::Write(res) => {
                             // If the previous write was successful, continue.
                             // Otherwise, error.
-                            res?;
-                            continue;
+                            return Poll::Ready(res);
                         }
                         Operation::Seek(_) => {
                             // Ignore the seek
@@ -985,7 +985,7 @@ impl Inner {
 
         match op {
             Operation::Read(_) => Poll::Ready(Ok(())),
-            Operation::Write(res) => Poll::Ready(res),
+            Operation::Write(res) => Poll::Ready(res.map(|_| ())),
             Operation::Seek(_) => Poll::Ready(Ok(())),
         }
     }
