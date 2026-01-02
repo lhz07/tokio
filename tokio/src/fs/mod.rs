@@ -229,6 +229,11 @@ pub use self::dir_builder::DirBuilder;
 mod file;
 pub use self::file::File;
 
+mod utils;
+pub use utils::{
+    AsyncFileRead, AsyncFileSeek, AsyncFileSeekExt, AsyncFileWrite, AsyncFileWriteExt,
+};
+
 mod hard_link;
 pub use self::hard_link::hard_link;
 

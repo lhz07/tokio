@@ -2,31 +2,17 @@
 //!
 //! [`File`]: File
 
-use crate::fs::{asyncify, OpenOptions};
-use crate::io::blocking::{Buf, DEFAULT_MAX_BUF_SIZE};
-use crate::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
-use crate::sync::Mutex;
+use crate::fs::utils::AsyncFileWrite;
+use crate::fs::{asyncify, AsyncFileRead, AsyncFileSeek, OpenOptions};
 
-use std::cmp;
 use std::fmt;
 use std::fs::{Metadata, Permissions};
-use std::future::Future;
-use std::io::{self, Seek, SeekFrom};
+use std::io;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{ready, Context, Poll};
 
 #[cfg(test)]
-use super::mocks::JoinHandle;
-#[cfg(test)]
 use super::mocks::MockFile as StdFile;
-#[cfg(test)]
-use super::mocks::{spawn_blocking, spawn_mandatory_blocking};
-#[cfg(not(test))]
-use crate::blocking::JoinHandle;
-#[cfg(not(test))]
-use crate::blocking::{spawn_blocking, spawn_mandatory_blocking};
 #[cfg(not(test))]
 use std::fs::File as StdFile;
 
@@ -89,32 +75,6 @@ use std::fs::File as StdFile;
 /// ```
 pub struct File {
     std: Arc<StdFile>,
-    inner: Mutex<Inner>,
-    max_buf_size: usize,
-}
-
-struct Inner {
-    state: State,
-
-    /// Errors from writes/flushes are returned in write/flush calls. If a write
-    /// error is observed while performing a read, it is saved until the next
-    /// write / flush call.
-    last_write_err: Option<io::ErrorKind>,
-
-    pos: u64,
-}
-
-#[derive(Debug)]
-enum State {
-    Idle(Option<Buf>),
-    Busy(JoinHandle<(Operation, Buf)>),
-}
-
-#[derive(Debug)]
-enum Operation {
-    Read(io::Result<usize>),
-    Write(io::Result<usize>),
-    Seek(io::Result<u64>),
 }
 
 impl File {
@@ -275,15 +235,7 @@ impl File {
     /// let file = tokio::fs::File::from_std(std_file);
     /// ```
     pub fn from_std(std: StdFile) -> File {
-        File {
-            std: Arc::new(std),
-            inner: Mutex::new(Inner {
-                state: State::Idle(Some(Buf::with_capacity(0))),
-                last_write_err: None,
-                pos: 0,
-            }),
-            max_buf_size: DEFAULT_MAX_BUF_SIZE,
-        }
+        File { std: Arc::new(std) }
     }
 
     /// Attempts to sync all OS-internal metadata to disk.
@@ -310,9 +262,6 @@ impl File {
     /// [`write_all`]: fn@crate::io::AsyncWriteExt::write_all
     /// [`AsyncWriteExt`]: trait@crate::io::AsyncWriteExt
     pub async fn sync_all(&self) -> io::Result<()> {
-        let mut inner = self.inner.lock().await;
-        inner.complete_inflight().await;
-
         let std = self.std.clone();
         asyncify(move || std.sync_all()).await
     }
@@ -345,9 +294,6 @@ impl File {
     /// [`write_all`]: fn@crate::io::AsyncWriteExt::write_all
     /// [`AsyncWriteExt`]: trait@crate::io::AsyncWriteExt
     pub async fn sync_data(&self) -> io::Result<()> {
-        let mut inner = self.inner.lock().await;
-        inner.complete_inflight().await;
-
         let std = self.std.clone();
         asyncify(move || std.sync_data()).await
     }
@@ -383,47 +329,8 @@ impl File {
     /// [`write_all`]: fn@crate::io::AsyncWriteExt::write_all
     /// [`AsyncWriteExt`]: trait@crate::io::AsyncWriteExt
     pub async fn set_len(&self, size: u64) -> io::Result<()> {
-        let mut inner = self.inner.lock().await;
-        inner.complete_inflight().await;
-
-        let mut buf = match inner.state {
-            State::Idle(ref mut buf_cell) => buf_cell.take().unwrap(),
-            _ => unreachable!(),
-        };
-
-        let seek = if !buf.is_empty() {
-            Some(SeekFrom::Current(buf.discard_read()))
-        } else {
-            None
-        };
-
         let std = self.std.clone();
-
-        inner.state = State::Busy(spawn_blocking(move || {
-            let res = if let Some(seek) = seek {
-                (&*std).seek(seek).and_then(|_| std.set_len(size))
-            } else {
-                std.set_len(size)
-            }
-            .map(|()| 0); // the value is discarded later
-
-            // Return the result as a seek
-            (Operation::Seek(res), buf)
-        }));
-
-        let (op, buf) = match inner.state {
-            State::Idle(_) => unreachable!(),
-            State::Busy(ref mut rx) => rx.await?,
-        };
-
-        inner.state = State::Idle(Some(buf));
-
-        match op {
-            Operation::Seek(res) => res.map(|pos| {
-                inner.pos = pos;
-            }),
-            _ => unreachable!(),
-        }
+        asyncify(move || std.set_len(size)).await
     }
 
     /// Queries metadata about the underlying file.
@@ -462,12 +369,9 @@ impl File {
     /// # }
     /// ```
     pub async fn try_clone(&self) -> io::Result<File> {
-        self.inner.lock().await.complete_inflight().await;
         let std = self.std.clone();
         let std_file = asyncify(move || std.try_clone()).await?;
-        let mut file = File::from_std(std_file);
-        file.set_max_buf_size(self.max_buf_size);
-        Ok(file)
+        Ok(File::from_std(std_file))
     }
 
     /// Destructures `File` into a [`std::fs::File`]. This function is
@@ -486,8 +390,7 @@ impl File {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn into_std(mut self) -> StdFile {
-        self.inner.get_mut().complete_inflight().await;
+    pub async fn into_std(self) -> StdFile {
         Arc::try_unwrap(self.std).expect("Arc::try_unwrap failed")
     }
 
@@ -553,334 +456,380 @@ impl File {
         let std = self.std.clone();
         asyncify(move || std.set_permissions(perm)).await
     }
+}
 
-    /// Set the maximum buffer size for the underlying [`AsyncRead`] / [`AsyncWrite`] operation.
-    ///
-    /// Although Tokio uses a sensible default value for this buffer size, this function would be
-    /// useful for changing that default depending on the situation.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use tokio::fs::File;
-    /// use tokio::io::AsyncWriteExt;
-    ///
-    /// # async fn dox() -> std::io::Result<()> {
-    /// let mut file = File::open("foo.txt").await?;
-    ///
-    /// // Set maximum buffer size to 8 MiB
-    /// file.set_max_buf_size(8 * 1024 * 1024);
-    ///
-    /// let mut buf = vec![1; 1024 * 1024 * 1024];
-    ///
-    /// // Write the 1 GiB buffer in chunks up to 8 MiB each.
-    /// file.write_all(&mut buf).await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn set_max_buf_size(&mut self, max_buf_size: usize) {
-        self.max_buf_size = max_buf_size;
-    }
+// impl AsyncRead for File {
+//     fn poll_read(
+//         self: Pin<&mut Self>,
+//         cx: &mut Context<'_>,
+//         dst: &mut ReadBuf<'_>,
+//     ) -> Poll<io::Result<()>> {
+//         ready!(crate::trace::trace_leaf(cx));
 
-    /// Get the maximum buffer size for the underlying [`AsyncRead`] / [`AsyncWrite`] operation.
-    pub fn max_buf_size(&self) -> usize {
-        self.max_buf_size
+//         let me = self.get_mut();
+//         let inner = me.inner.get_mut();
+
+//         loop {
+//             match inner.state {
+//                 State::Idle(ref mut buf_cell) => {
+//                     let mut buf = buf_cell.take().unwrap();
+
+//                     if !buf.is_empty() || dst.remaining() == 0 {
+//                         buf.copy_to(dst);
+//                         *buf_cell = Some(buf);
+//                         return Poll::Ready(Ok(()));
+//                     }
+
+//                     let std = me.std.clone();
+
+//                     let max_buf_size = cmp::min(dst.remaining(), me.max_buf_size);
+//                     inner.state = State::Busy(spawn_blocking(move || {
+//                         // SAFETY: the `Read` implementation of `std` does not
+//                         // read from the buffer it is borrowing and correctly
+//                         // reports the length of the data written into the buffer.
+//                         let res = unsafe { buf.read_from(&mut &*std, max_buf_size) };
+//                         (Operation::Read(res), buf)
+//                     }));
+//                 }
+//                 State::Busy(ref mut rx) => {
+//                     let (op, mut buf) = ready!(Pin::new(rx).poll(cx))?;
+
+//                     match op {
+//                         Operation::Read(Ok(_)) => {
+//                             buf.copy_to(dst);
+//                             inner.state = State::Idle(Some(buf));
+//                             return Poll::Ready(Ok(()));
+//                         }
+//                         Operation::Read(Err(e)) => {
+//                             assert!(buf.is_empty());
+
+//                             inner.state = State::Idle(Some(buf));
+//                             return Poll::Ready(Err(e));
+//                         }
+//                         Operation::Write(Ok(_)) => {
+//                             assert!(buf.is_empty());
+//                             inner.state = State::Idle(Some(buf));
+//                             continue;
+//                         }
+//                         Operation::Write(Err(e)) => {
+//                             assert!(inner.last_write_err.is_none());
+//                             inner.last_write_err = Some(e.kind());
+//                             inner.state = State::Idle(Some(buf));
+//                         }
+//                         Operation::Seek(result) => {
+//                             assert!(buf.is_empty());
+//                             inner.state = State::Idle(Some(buf));
+//                             if let Ok(pos) = result {
+//                                 inner.pos = pos;
+//                             }
+//                             continue;
+//                         }
+//                     }
+//                 }
+//             }
+//         }
+//     }
+// }
+
+// impl AsyncSeek for File {
+//     fn start_seek(self: Pin<&mut Self>, mut pos: SeekFrom) -> io::Result<()> {
+//         let me = self.get_mut();
+//         let inner = me.inner.get_mut();
+
+//         match inner.state {
+//             State::Busy(_) => Err(io::Error::new(
+//                 io::ErrorKind::Other,
+//                 "other file operation is pending, call poll_complete before start_seek",
+//             )),
+//             State::Idle(ref mut buf_cell) => {
+//                 let mut buf = buf_cell.take().unwrap();
+
+//                 // Factor in any unread data from the buf
+//                 if !buf.is_empty() {
+//                     let n = buf.discard_read();
+
+//                     if let SeekFrom::Current(ref mut offset) = pos {
+//                         *offset += n;
+//                     }
+//                 }
+
+//                 let std = me.std.clone();
+
+//                 inner.state = State::Busy(spawn_blocking(move || {
+//                     let res = (&*std).seek(pos);
+//                     (Operation::Seek(res), buf)
+//                 }));
+//                 Ok(())
+//             }
+//         }
+//     }
+
+//     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+//         ready!(crate::trace::trace_leaf(cx));
+//         let inner = self.inner.get_mut();
+
+//         loop {
+//             match inner.state {
+//                 State::Idle(_) => return Poll::Ready(Ok(inner.pos)),
+//                 State::Busy(ref mut rx) => {
+//                     let (op, buf) = ready!(Pin::new(rx).poll(cx))?;
+//                     inner.state = State::Idle(Some(buf));
+
+//                     match op {
+//                         Operation::Read(_) => {}
+//                         Operation::Write(Err(e)) => {
+//                             assert!(inner.last_write_err.is_none());
+//                             inner.last_write_err = Some(e.kind());
+//                         }
+//                         Operation::Write(_) => {}
+//                         Operation::Seek(res) => {
+//                             if let Ok(pos) = res {
+//                                 inner.pos = pos;
+//                             }
+//                             return Poll::Ready(res);
+//                         }
+//                     }
+//                 }
+//             }
+//         }
+//     }
+// }
+
+// impl AsyncWrite for File {
+//     fn poll_write(
+//         self: Pin<&mut Self>,
+//         cx: &mut Context<'_>,
+//         src: &[u8],
+//     ) -> Poll<io::Result<usize>> {
+//         ready!(crate::trace::trace_leaf(cx));
+//         let me = self.get_mut();
+//         let inner = me.inner.get_mut();
+
+//         if let Some(e) = inner.last_write_err.take() {
+//             return Poll::Ready(Err(e.into()));
+//         }
+
+//         loop {
+//             match inner.state {
+//                 State::Idle(ref mut buf_cell) => {
+//                     let mut buf = buf_cell.take().unwrap();
+
+//                     let seek = if !buf.is_empty() {
+//                         Some(SeekFrom::Current(buf.discard_read()))
+//                     } else {
+//                         None
+//                     };
+
+//                     let n = buf.copy_from(src, me.max_buf_size);
+//                     let std = me.std.clone();
+//                     let waker = cx.waker().clone();
+//                     let blocking_task_join_handle = spawn_mandatory_blocking(move || {
+//                         let res = if let Some(seek) = seek {
+//                             (&*std).seek(seek).and_then(|_| buf.write_to(&mut &*std))
+//                         } else {
+//                             buf.write_to(&mut &*std)
+//                         };
+//                         let res = res.map(|_| n);
+//                         waker.wake();
+//                         (Operation::Write(res), buf)
+//                     })
+//                     .ok_or_else(|| {
+//                         io::Error::new(io::ErrorKind::Other, "background task failed")
+//                     })?;
+
+//                     inner.state = State::Busy(blocking_task_join_handle);
+
+//                     return Poll::Pending;
+//                 }
+//                 State::Busy(ref mut rx) => {
+//                     let (op, buf) = ready!(Pin::new(rx).poll(cx))?;
+//                     inner.state = State::Idle(Some(buf));
+
+//                     match op {
+//                         Operation::Read(_) => {
+//                             // We don't care about the result here. The fact
+//                             // that the cursor has advanced will be reflected in
+//                             // the next iteration of the loop
+//                             continue;
+//                         }
+//                         Operation::Write(res) => {
+//                             // If the previous write was successful, continue.
+//                             // Otherwise, error.
+//                             return Poll::Ready(res);
+//                         }
+//                         Operation::Seek(_) => {
+//                             // Ignore the seek
+//                             continue;
+//                         }
+//                     }
+//                 }
+//             }
+//         }
+//     }
+
+//     fn poll_write_ext(
+//         self: Pin<&mut Self>,
+//         cx: &mut Context<'_>,
+//         is_writing: &mut bool,
+//         buf: &[u8],
+//     ) -> Poll<io::Result<usize>> {
+//         let me = self.get_mut();
+//         let inner = me.inner.get_mut();
+//         match inner.state {
+//             State::Idle(ref mut buf_cell) => {
+//                 let buf_cell = buf_cell.take().unwrap();
+//                 let std = me.std.clone();
+//                 let waker = cx.waker().clone();
+//                 *is_writing = true;
+//                 let buf_ptr_wrap = SliceWrap(buf.as_ptr());
+//                 let buf_len = buf.len();
+//                 let blocking_task_join_handle = spawn_mandatory_blocking(move || {
+//                     let buf_wrap = buf_ptr_wrap;
+//                     let buf_slice = unsafe { std::slice::from_raw_parts(buf_wrap.0, buf_len) };
+//                     let std_file = &mut &*std;
+//                     let res = std_file.write_all(buf_slice);
+//                     let res = res.map(|_| buf_len);
+//                     waker.wake();
+//                     (Operation::Write(res), buf_cell)
+//                 })
+//                 .ok_or_else(|| {
+//                     // reset the state
+//                     *is_writing = false;
+//                     io::Error::new(io::ErrorKind::Other, "background task failed")
+//                 })?;
+
+//                 inner.state = State::Busy(blocking_task_join_handle);
+
+//                 return Poll::Pending;
+//             }
+//             State::Busy(ref mut rx) => {
+//                 let (op, buf) = ready!(Pin::new(rx).poll(cx))?;
+//                 *is_writing = false;
+//                 inner.state = State::Idle(Some(buf));
+
+//                 match op {
+//                     Operation::Read(_) => {
+//                         // We don't care about the result here. The fact
+//                         // that the cursor has advanced will be reflected in
+//                         // the next iteration of the loop
+//                         unreachable!()
+//                     }
+//                     Operation::Write(res) => {
+//                         // If the previous write was successful, continue.
+//                         // Otherwise, error.
+//                         return Poll::Ready(res);
+//                     }
+//                     Operation::Seek(_) => {
+//                         // Ignore the seek
+//                         unreachable!()
+//                     }
+//                 }
+//             }
+//         }
+//     }
+
+//     fn poll_write_vectored(
+//         self: Pin<&mut Self>,
+//         cx: &mut Context<'_>,
+//         bufs: &[io::IoSlice<'_>],
+//     ) -> Poll<Result<usize, io::Error>> {
+//         ready!(crate::trace::trace_leaf(cx));
+//         let me = self.get_mut();
+//         let inner = me.inner.get_mut();
+
+//         if let Some(e) = inner.last_write_err.take() {
+//             return Poll::Ready(Err(e.into()));
+//         }
+
+//         loop {
+//             match inner.state {
+//                 State::Idle(ref mut buf_cell) => {
+//                     let mut buf = buf_cell.take().unwrap();
+
+//                     let seek = if !buf.is_empty() {
+//                         Some(SeekFrom::Current(buf.discard_read()))
+//                     } else {
+//                         None
+//                     };
+
+//                     let n = buf.copy_from_bufs(bufs, me.max_buf_size);
+//                     let std = me.std.clone();
+//                     let waker = cx.waker().clone();
+//                     let blocking_task_join_handle = spawn_mandatory_blocking(move || {
+//                         let res = if let Some(seek) = seek {
+//                             (&*std).seek(seek).and_then(|_| buf.write_to(&mut &*std))
+//                         } else {
+//                             buf.write_to(&mut &*std)
+//                         };
+//                         let res = res.map(|_| n);
+//                         waker.wake();
+//                         (Operation::Write(res), buf)
+//                     })
+//                     .ok_or_else(|| {
+//                         io::Error::new(io::ErrorKind::Other, "background task failed")
+//                     })?;
+
+//                     inner.state = State::Busy(blocking_task_join_handle);
+
+//                     return Poll::Pending;
+//                 }
+//                 State::Busy(ref mut rx) => {
+//                     let (op, buf) = ready!(Pin::new(rx).poll(cx))?;
+//                     inner.state = State::Idle(Some(buf));
+
+//                     match op {
+//                         Operation::Read(_) => {
+//                             // We don't care about the result here. The fact
+//                             // that the cursor has advanced will be reflected in
+//                             // the next iteration of the loop
+//                             continue;
+//                         }
+//                         Operation::Write(res) => {
+//                             // If the previous write was successful, continue.
+//                             // Otherwise, error.
+//                             return Poll::Ready(res);
+//                         }
+//                         Operation::Seek(_) => {
+//                             // Ignore the seek
+//                             continue;
+//                         }
+//                     }
+//                 }
+//             }
+//         }
+//     }
+
+//     fn is_write_vectored(&self) -> bool {
+//         true
+//     }
+
+//     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+//         ready!(crate::trace::trace_leaf(cx));
+//         let inner = self.inner.get_mut();
+//         inner.poll_flush(cx)
+//     }
+
+//     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+//         ready!(crate::trace::trace_leaf(cx));
+//         self.poll_flush(cx)
+//     }
+// }
+
+impl AsyncFileRead for File {
+    fn to_reader(&self) -> impl std::io::Read + Send + Sync + 'static {
+        self.std.clone()
     }
 }
 
-impl AsyncRead for File {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        dst: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        ready!(crate::trace::trace_leaf(cx));
-
-        let me = self.get_mut();
-        let inner = me.inner.get_mut();
-
-        loop {
-            match inner.state {
-                State::Idle(ref mut buf_cell) => {
-                    let mut buf = buf_cell.take().unwrap();
-
-                    if !buf.is_empty() || dst.remaining() == 0 {
-                        buf.copy_to(dst);
-                        *buf_cell = Some(buf);
-                        return Poll::Ready(Ok(()));
-                    }
-
-                    let std = me.std.clone();
-
-                    let max_buf_size = cmp::min(dst.remaining(), me.max_buf_size);
-                    inner.state = State::Busy(spawn_blocking(move || {
-                        // SAFETY: the `Read` implementation of `std` does not
-                        // read from the buffer it is borrowing and correctly
-                        // reports the length of the data written into the buffer.
-                        let res = unsafe { buf.read_from(&mut &*std, max_buf_size) };
-                        (Operation::Read(res), buf)
-                    }));
-                }
-                State::Busy(ref mut rx) => {
-                    let (op, mut buf) = ready!(Pin::new(rx).poll(cx))?;
-
-                    match op {
-                        Operation::Read(Ok(_)) => {
-                            buf.copy_to(dst);
-                            inner.state = State::Idle(Some(buf));
-                            return Poll::Ready(Ok(()));
-                        }
-                        Operation::Read(Err(e)) => {
-                            assert!(buf.is_empty());
-
-                            inner.state = State::Idle(Some(buf));
-                            return Poll::Ready(Err(e));
-                        }
-                        Operation::Write(Ok(_)) => {
-                            assert!(buf.is_empty());
-                            inner.state = State::Idle(Some(buf));
-                            continue;
-                        }
-                        Operation::Write(Err(e)) => {
-                            assert!(inner.last_write_err.is_none());
-                            inner.last_write_err = Some(e.kind());
-                            inner.state = State::Idle(Some(buf));
-                        }
-                        Operation::Seek(result) => {
-                            assert!(buf.is_empty());
-                            inner.state = State::Idle(Some(buf));
-                            if let Ok(pos) = result {
-                                inner.pos = pos;
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
+impl AsyncFileSeek for File {
+    fn to_seeker(&self) -> impl std::io::Seek + Send + Sync + 'static {
+        self.std.clone()
     }
 }
 
-impl AsyncSeek for File {
-    fn start_seek(self: Pin<&mut Self>, mut pos: SeekFrom) -> io::Result<()> {
-        let me = self.get_mut();
-        let inner = me.inner.get_mut();
-
-        match inner.state {
-            State::Busy(_) => Err(io::Error::new(
-                io::ErrorKind::Other,
-                "other file operation is pending, call poll_complete before start_seek",
-            )),
-            State::Idle(ref mut buf_cell) => {
-                let mut buf = buf_cell.take().unwrap();
-
-                // Factor in any unread data from the buf
-                if !buf.is_empty() {
-                    let n = buf.discard_read();
-
-                    if let SeekFrom::Current(ref mut offset) = pos {
-                        *offset += n;
-                    }
-                }
-
-                let std = me.std.clone();
-
-                inner.state = State::Busy(spawn_blocking(move || {
-                    let res = (&*std).seek(pos);
-                    (Operation::Seek(res), buf)
-                }));
-                Ok(())
-            }
-        }
-    }
-
-    fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
-        ready!(crate::trace::trace_leaf(cx));
-        let inner = self.inner.get_mut();
-
-        loop {
-            match inner.state {
-                State::Idle(_) => return Poll::Ready(Ok(inner.pos)),
-                State::Busy(ref mut rx) => {
-                    let (op, buf) = ready!(Pin::new(rx).poll(cx))?;
-                    inner.state = State::Idle(Some(buf));
-
-                    match op {
-                        Operation::Read(_) => {}
-                        Operation::Write(Err(e)) => {
-                            assert!(inner.last_write_err.is_none());
-                            inner.last_write_err = Some(e.kind());
-                        }
-                        Operation::Write(_) => {}
-                        Operation::Seek(res) => {
-                            if let Ok(pos) = res {
-                                inner.pos = pos;
-                            }
-                            return Poll::Ready(res);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl AsyncWrite for File {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        src: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        ready!(crate::trace::trace_leaf(cx));
-        let me = self.get_mut();
-        let inner = me.inner.get_mut();
-
-        if let Some(e) = inner.last_write_err.take() {
-            return Poll::Ready(Err(e.into()));
-        }
-
-        loop {
-            match inner.state {
-                State::Idle(ref mut buf_cell) => {
-                    let mut buf = buf_cell.take().unwrap();
-
-                    let seek = if !buf.is_empty() {
-                        Some(SeekFrom::Current(buf.discard_read()))
-                    } else {
-                        None
-                    };
-
-                    let n = buf.copy_from(src, me.max_buf_size);
-                    let std = me.std.clone();
-                    let waker = cx.waker().clone();
-                    let blocking_task_join_handle = spawn_mandatory_blocking(move || {
-                        let res = if let Some(seek) = seek {
-                            (&*std).seek(seek).and_then(|_| buf.write_to(&mut &*std))
-                        } else {
-                            buf.write_to(&mut &*std)
-                        };
-                        let res = res.map(|_| n);
-                        waker.wake();
-                        (Operation::Write(res), buf)
-                    })
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::Other, "background task failed")
-                    })?;
-
-                    inner.state = State::Busy(blocking_task_join_handle);
-
-                    return Poll::Pending;
-                }
-                State::Busy(ref mut rx) => {
-                    let (op, buf) = ready!(Pin::new(rx).poll(cx))?;
-                    inner.state = State::Idle(Some(buf));
-
-                    match op {
-                        Operation::Read(_) => {
-                            // We don't care about the result here. The fact
-                            // that the cursor has advanced will be reflected in
-                            // the next iteration of the loop
-                            continue;
-                        }
-                        Operation::Write(res) => {
-                            // If the previous write was successful, continue.
-                            // Otherwise, error.
-                            return Poll::Ready(res);
-                        }
-                        Operation::Seek(_) => {
-                            // Ignore the seek
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<Result<usize, io::Error>> {
-        ready!(crate::trace::trace_leaf(cx));
-        let me = self.get_mut();
-        let inner = me.inner.get_mut();
-
-        if let Some(e) = inner.last_write_err.take() {
-            return Poll::Ready(Err(e.into()));
-        }
-
-        loop {
-            match inner.state {
-                State::Idle(ref mut buf_cell) => {
-                    let mut buf = buf_cell.take().unwrap();
-
-                    let seek = if !buf.is_empty() {
-                        Some(SeekFrom::Current(buf.discard_read()))
-                    } else {
-                        None
-                    };
-
-                    let n = buf.copy_from_bufs(bufs, me.max_buf_size);
-                    let std = me.std.clone();
-                    let waker = cx.waker().clone();
-                    let blocking_task_join_handle = spawn_mandatory_blocking(move || {
-                        let res = if let Some(seek) = seek {
-                            (&*std).seek(seek).and_then(|_| buf.write_to(&mut &*std))
-                        } else {
-                            buf.write_to(&mut &*std)
-                        };
-                        let res = res.map(|_| n);
-                        waker.wake();
-                        (Operation::Write(res), buf)
-                    })
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::Other, "background task failed")
-                    })?;
-
-                    inner.state = State::Busy(blocking_task_join_handle);
-
-                    return Poll::Pending;
-                }
-                State::Busy(ref mut rx) => {
-                    let (op, buf) = ready!(Pin::new(rx).poll(cx))?;
-                    inner.state = State::Idle(Some(buf));
-
-                    match op {
-                        Operation::Read(_) => {
-                            // We don't care about the result here. The fact
-                            // that the cursor has advanced will be reflected in
-                            // the next iteration of the loop
-                            continue;
-                        }
-                        Operation::Write(res) => {
-                            // If the previous write was successful, continue.
-                            // Otherwise, error.
-                            return Poll::Ready(res);
-                        }
-                        Operation::Seek(_) => {
-                            // Ignore the seek
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        true
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        ready!(crate::trace::trace_leaf(cx));
-        let inner = self.inner.get_mut();
-        inner.poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        ready!(crate::trace::trace_leaf(cx));
-        self.poll_flush(cx)
+impl AsyncFileWrite for File {
+    fn to_writer(&self) -> impl std::io::Write + Send + Sync + 'static {
+        self.std.clone()
     }
 }
 
@@ -947,46 +896,6 @@ cfg_windows! {
             // Safety: exactly the same safety contract as
             // `FromRawHandle::from_raw_handle`.
             unsafe { StdFile::from_raw_handle(handle).into() }
-        }
-    }
-}
-
-impl Inner {
-    async fn complete_inflight(&mut self) {
-        use std::future::poll_fn;
-
-        poll_fn(|cx| self.poll_complete_inflight(cx)).await;
-    }
-
-    fn poll_complete_inflight(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        ready!(crate::trace::trace_leaf(cx));
-        match self.poll_flush(cx) {
-            Poll::Ready(Err(e)) => {
-                self.last_write_err = Some(e.kind());
-                Poll::Ready(())
-            }
-            Poll::Ready(Ok(())) => Poll::Ready(()),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        if let Some(e) = self.last_write_err.take() {
-            return Poll::Ready(Err(e.into()));
-        }
-
-        let (op, buf) = match self.state {
-            State::Idle(_) => return Poll::Ready(Ok(())),
-            State::Busy(ref mut rx) => ready!(Pin::new(rx).poll(cx))?,
-        };
-
-        // The buffer is not used here
-        self.state = State::Idle(Some(buf));
-
-        match op {
-            Operation::Read(_) => Poll::Ready(Ok(())),
-            Operation::Write(res) => Poll::Ready(res.map(|_| ())),
-            Operation::Seek(_) => Poll::Ready(Ok(())),
         }
     }
 }
